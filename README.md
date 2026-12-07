@@ -22,22 +22,89 @@ A wallet transaction and its pending receipt metadata commit together in Yugabyt
 - At least 8 GB free RAM for the final three-node local cluster
 - Git
  
-## Local endterm setup
- 
-1. Copy `.env.example` to `.env`.
-2. Replace `RUN_ID`, `ADMIN_TOKEN`, `S3_BUCKET`, and the MinIO credential placeholders. Never commit `.env`.
-3. Start MinIO and create the bucket using the commands in the lab tutorial (A1).
-4. Start one database node, the API, and one worker:
- 
-```bash
-docker compose up -d yb1
-until docker compose exec yb1 postgres/bin/pg_isready -U yugabyte -h yb1; do sleep 2; done
-docker compose up --build -d api backup-worker-1
-docker compose ps
-curl http://localhost:8000/health
+## Local endterm setup on Windows
+
+Run these commands in PowerShell from the repository root. Start Docker Desktop in Linux containers mode and check that `docker version` shows a `Server` section. Check the S3 client with `aws --version`.
+
+### Configure the environment and start MinIO
+
+```powershell
+if (!(Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
 ```
- 
-The health response must contain your own `RUN_ID`.
+
+Edit `.env` and replace `RUN_ID`, `ADMIN_TOKEN`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` with your own lab values. Keep the existing `.env` when restarting the same run. AWS CLI uses the local MinIO credentials and endpoint. Keep `.env` out of Git.
+
+```powershell
+Get-Content -LiteralPath .env | ForEach-Object {
+    if ($_ -match '^(RUN_ID|S3_BUCKET|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)=(.+)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
+$env:AWS_SESSION_TOKEN = $null
+$env:AWS_SECURITY_TOKEN = $null
+$env:COMPOSE_PROFILES = $null
+$s3Args = @('--endpoint-url', 'http://127.0.0.1:9000', '--region', 'us-east-1', '--no-cli-pager')
+
+docker compose config --quiet
+if ($LASTEXITCODE -ne 0) { throw 'Check the Compose configuration and .env.' }
+docker compose up -d minio
+if ($LASTEXITCODE -ne 0) { throw 'MinIO did not start.' }
+curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused http://127.0.0.1:9000/minio/health/live
+if ($LASTEXITCODE -ne 0) { throw 'MinIO did not pass its health check.' }
+```
+
+Create the private bucket once for this MinIO volume. On subsequent starts, run `head-bucket` to check the existing bucket.
+
+```powershell
+aws s3api create-bucket --bucket $env:S3_BUCKET @s3Args
+```
+
+```powershell
+aws s3api head-bucket --bucket $env:S3_BUCKET @s3Args
+if ($LASTEXITCODE -ne 0) { throw 'Check the MinIO bucket and credentials before starting the API.' }
+```
+
+### Prepare the YugabyteDB data volume and start YSQL
+
+Before the first start with a new `yb1-data` volume, give the `yugabyte` user ownership of the mounted data directory. If `yb1` is already restarting with `Permission denied` for `/home/yugabyte/yb_data/conf`, stop it with `docker compose stop yb1` first. The one-off command updates the directory owner and preserves the data.
+
+```powershell
+docker compose run --rm --no-deps --user 0 --entrypoint /bin/sh yb1 -c 'chown yugabyte:users /home/yugabyte/yb_data'
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the yb1 data volume.' }
+```
+
+```powershell
+docker compose up -d yb1
+if ($LASTEXITCODE -ne 0) { throw 'YugabyteDB did not start.' }
+$deadline = (Get-Date).AddMinutes(3)
+do {
+    docker compose exec -T yb1 postgres/bin/pg_isready -U yugabyte -h yb1 -p 5433
+    $ready = $LASTEXITCODE -eq 0
+    if (!$ready) { Start-Sleep -Seconds 2 }
+} until ($ready -or (Get-Date) -ge $deadline)
+if (!$ready) { throw 'YSQL is unavailable. Check docker compose logs --tail=100 yb1.' }
+```
+
+### Start the API and backup worker
+
+Start the API first so it can initialize the schema. Start the worker once `/health` confirms that the database and bucket are accessible.
+
+```powershell
+docker compose up --build -d api
+if ($LASTEXITCODE -ne 0) { throw 'The API did not start.' }
+$health = curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused http://127.0.0.1:8000/health
+if ($LASTEXITCODE -ne 0) { throw 'Check docker compose logs --tail=100 api.' }
+$healthData = $health | ConvertFrom-Json
+if ($healthData.status -ne 'ok' -or $healthData.run_id -cne $env:RUN_ID) {
+    throw 'The health response did not confirm the configured RUN_ID.'
+}
+$health
+docker compose up -d backup-worker-1
+if ($LASTEXITCODE -ne 0) { throw 'The backup worker did not start.' }
+docker compose ps
+```
+
+Expect `status=ok` with your `RUN_ID` and four running services named `minio`, `yb1`, `api`, and `backup-worker-1`.
  
 ## Final cluster setup
  
@@ -113,7 +180,7 @@ Keep these directories in your repository:
  
 - `evidence/`: run manifest, raw test output, SQL results, checksum comparisons, deployment identifiers, and failure experiment records.
 - `report/`: concise endterm summary or final report.
-- `slides/`: five endterm slides or 10–12 final slides.
+- `report/slides/`: five endterm slides or 10–12 final slides.
  
 Every final screenshot and report must be traceable to the same `RUN_ID` and Git commit. Do not invent successful writes during quorum loss or copy performance values from another run.
  
